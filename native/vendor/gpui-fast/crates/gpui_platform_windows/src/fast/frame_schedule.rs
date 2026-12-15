@@ -76,10 +76,12 @@ impl FrameRequest {
     }
 
     pub(crate) fn request(&self) {
-        // A request already pending has woken the worker, which has yet to take it.
-        if !self.pending.swap(true, Ordering::AcqRel) {
-            self.wake.request();
-        }
+        // RSCode: wakes the worker even when a request is pending. The worker leaves the request of a window it
+        // cannot present (hidden, minimized, cloaked) for later, and `open_window` registers each window before
+        // its first `ShowWindow`; swallowing the wake then left the worker asleep, so a window drew only when
+        // Windows painted it, as a restore or a resize does. Pending requests still collapse into one frame.
+        self.pending.store(true, Ordering::Release);
+        self.wake.request();
     }
 
     /// Starts scheduling after the window is added to the worker's tracked list.
@@ -316,6 +318,25 @@ mod tests {
             assert!(!request.take());
             assert!(!*wake.pending.lock());
         }
+    }
+
+    /// RSCode: a window registers before its first `ShowWindow`, so the worker wakes to a window it cannot present
+    /// and leaves its request pending. The requests after the window shows must still wake the worker, or every
+    /// change waits for Windows to paint the window (a minimize and restore).
+    #[test]
+    fn a_request_left_for_a_hidden_window_does_not_swallow_the_next_wake() {
+        let wake = Arc::new(FrameWake::default());
+        let request = FrameRequest::new(wake.clone());
+        let running = AtomicBool::new(false);
+        request.start();
+        assert!(wake.wait(&running, true));
+        // The worker found the window hidden and did not take the request.
+
+        request.request();
+        assert!(*wake.pending.lock(), "the request after the window shows wakes the worker");
+        assert!(wake.wait(&running, true));
+        assert!(request.take());
+        assert!(!request.take(), "the requests collapse into one frame");
     }
 
     #[test]
